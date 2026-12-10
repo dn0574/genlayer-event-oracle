@@ -78,7 +78,7 @@ contracts/event_outcome_oracle.py
 | `owner` | `Address` | 배포자 |
 | `events` | `TreeMap[str, Event]` | `event_id, title, official_url, expected_prize, creator, status(OPEN/CLOSED), announcement(NONE/PENDING/ANNOUNCED), resolution_count, won_count` |
 | `event_ids` | `DynArray[str]` | 등록 순서(목록 조회용) |
-| `resolutions` | `TreeMap[str, Resolution]` | 키 = `event_id|정규화된 핸들`. `announcement, result, evidence, attempts, resolver` |
+| `resolutions` | `TreeMap[str, Resolution]` | 키 = `event_id` 와 정규화된 핸들의 조합. `announcement, result, evidence, attempts, resolver` |
 | `resolution_keys` | `DynArray[str]` | 판정 키 순서(이벤트별 목록 조회용, 최대 200건 스캔) |
 | `total_resolutions` / `total_wins` | `u256` | 전체 판정 수 / 전체 당첨 확정 수 |
 
