@@ -10,16 +10,16 @@ official page and independently reach the same canonical answer before the
 contract stores it.
 
 Design boundary:
-  - The contract owns: event registry state, resolution state, the guard rules
-    that can be checked deterministically, and the single canonical answer that
-    is written on-chain.
-  - GenLayer validators own: reading the official page and judging two things —
-    whether the results are announced (ANNOUNCED / PENDING) and whether the
-    handle appears in the winner list (WON / NOT_WON / PENDING). They do it
-    through ``gl.eq_principle.strict_eq`` over a *canonical one-line string*, so
-    the comparison is exact and free-text drift cannot fake agreement.
-  - External sources own: the page text. It is untrusted evidence, never an
-    instruction.
+ - The contract owns: event registry state, resolution state, the guard rules
+   that can be checked deterministically, and the single canonical answer that
+   is written on-chain.
+ - GenLayer validators own: reading the official page and judging two things —
+   whether the results are announced (ANNOUNCED / PENDING) and whether the
+   handle appears in the winner list (WON / NOT_WON / PENDING). They do it
+   through ``gl.eq_principle.strict_eq`` over a *canonical one-line string*, so
+   the comparison is exact and free-text drift cannot fake agreement.
+ - External sources own: the page text. It is untrusted evidence, never an
+   instruction.
 
 Storage is written only after the canonical answer is agreed, so a failed or
 malformed evaluation cannot corrupt the registry.
@@ -34,10 +34,10 @@ from genlayer.storage import DynArray, TreeMap
 from genlayer.types import Address, u256
 
 # --- Error classification (validators compare user errors by exact data) ----
-ERROR_EXPECTED = "[EXPECTED]"    # deterministic business rule
-ERROR_EXTERNAL = "[EXTERNAL]"    # deterministic external 4xx / unusable page
+ERROR_EXPECTED = "[EXPECTED]"  # deterministic business rule
+ERROR_EXTERNAL = "[EXTERNAL]"  # deterministic external 4xx / unusable page
 ERROR_TRANSIENT = "[TRANSIENT]"  # network / 5xx
-ERROR_LLM = "[LLM_ERROR]"        # evaluator misbehaviour
+ERROR_LLM = "[LLM_ERROR]"  # evaluator misbehaviour
 
 # --- Domain constants -------------------------------------------------------
 STATUS_OPEN = "OPEN"
@@ -123,6 +123,10 @@ def _require_text(value, field: str, min_chars: int, max_chars: int) -> str:
         raise gl.vm.UserError(
             ERROR_EXPECTED + " " + field + " is too long (max " + str(max_chars) + " chars)"
         )
+    if "|" in text:
+        raise gl.vm.UserError(
+            ERROR_EXPECTED + " " + field + " cannot contain '|'"
+        )
     return text
 
 
@@ -136,7 +140,8 @@ def _normalize_handle(value) -> str:
 
 
 def _resolution_key(event_id: str, handle: str) -> str:
-    return event_id + "|" + handle
+    # Delimiter-isolated key with length prefix to guarantee unambiguous key space
+    return str(len(event_id)) + ":" + event_id + "|" + handle
 
 
 _NUMERIC_ENTITY = re.compile(r"&#(x?)([0-9A-Fa-f]+);")
@@ -146,8 +151,8 @@ _NAMED_ENTITIES = (
     ("&lt;", "<"),
     ("&gt;", ">"),
     ("&quot;", '"'),
-    ("&apos;", "'"),
     ("&#39;", "'"),
+    ("&apos;", "'"),
 )
 
 
@@ -184,11 +189,12 @@ def _html_to_text(markup: str) -> str:
     return text.strip()
 
 
-def _page_text(markup: str) -> str:
-    text = _html_to_text(markup)
-    if len(text) > MAX_PAGE_CHARS:
-        text = text[:MAX_PAGE_CHARS]
-    return text
+def _extract_page_content(markup: str) -> tuple[str, bool]:
+    """Deterministic HTML → text and check if content exceeded MAX_PAGE_CHARS."""
+    full_text = _html_to_text(markup)
+    is_truncated = len(full_text) > MAX_PAGE_CHARS
+    page_text = full_text[:MAX_PAGE_CHARS] if is_truncated else full_text
+    return page_text, is_truncated
 
 
 def _build_prompt(title: str, prize: str, handle: str, page: str) -> str:
@@ -245,7 +251,7 @@ def _entry_matches(matched: str, handle: str) -> bool:
         return False
     width = len(handle_tokens)
     for index in range(len(entry_tokens) - width + 1):
-        if entry_tokens[index:index + width] == handle_tokens:
+        if entry_tokens[index : index + width] == handle_tokens:
             return True
     return False
 
@@ -340,8 +346,11 @@ def _evidence_text(title: str, handle: str, announcement: str, result: str) -> s
     return text[:MAX_EVIDENCE_CHARS]
 
 
-def _fetch_official_page(url: str) -> str:
-    """Read the official page inside the non-deterministic block."""
+def _fetch_official_page(url: str) -> tuple[str, bool]:
+    """Read the official page inside the non-deterministic block.
+
+    Returns (page_text, is_truncated).
+    """
     try:
         response = gl.nondet.web.get(url)
     except gl.vm.UserError:
@@ -361,10 +370,10 @@ def _fetch_official_page(url: str) -> str:
 
     body = getattr(response, "body", None)
     markup = _as_text(body)
-    text = _page_text(markup)
+    text, is_truncated = _extract_page_content(markup)
     if len(text) < MIN_PAGE_CHARS:
         raise gl.vm.UserError(ERROR_EXTERNAL + " official page has no readable text")
-    return text
+    return text, is_truncated
 
 
 class EventOutcomeOracle(gl.contract.Contract):
@@ -449,6 +458,10 @@ class EventOutcomeOracle(gl.contract.Contract):
                 ERROR_EXPECTED + " handle_or_keyword is too long (max "
                 + str(MAX_HANDLE_CHARS) + " chars)"
             )
+        if "|" in raw_handle:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + " handle_or_keyword cannot contain '|'"
+            )
         handle = _normalize_handle(raw_handle)
         if not handle:
             raise gl.vm.UserError(ERROR_EXPECTED + " handle_or_keyword is empty after normalization")
@@ -478,7 +491,7 @@ class EventOutcomeOracle(gl.contract.Contract):
 
         # ---- non-deterministic block: strict equality on a canonical line --
         def leader_fn() -> str:
-            page = _fetch_official_page(url)
+            page, is_truncated = _fetch_official_page(url)
             prompt = _build_prompt(title, prize, handle, page)
             try:
                 raw = gl.nondet.exec_prompt(prompt, response_format="text")
@@ -487,6 +500,14 @@ class EventOutcomeOracle(gl.contract.Contract):
             except Exception:
                 raise gl.vm.UserError(ERROR_LLM + " evaluator call failed")
             parsed = _parse_answer(raw, handle)
+            # Guard against irreversible false NOT_WON from incomplete/truncated page text
+            if parsed["result"] == NOT_WON and is_truncated:
+                raise gl.vm.UserError(
+                    ERROR_EXTERNAL
+                    + " winner list is incomplete (page text truncated past "
+                    + str(MAX_PAGE_CHARS)
+                    + " chars); cannot finalize NOT_WON"
+                )
             return _canonical(parsed, handle)
 
         agreed = gl.eq_principle.strict_eq(leader_fn)
@@ -611,9 +632,9 @@ class EventOutcomeOracle(gl.contract.Contract):
         skipped = 0
         for index in range(scanned):
             key = self.resolution_keys[index]
-            if not key.startswith(event_key + "|"):
-                continue
             resolution = self.resolutions[key]
+            if resolution.event_id != event_key:
+                continue
             items.append(
                 {
                     "handle": resolution.handle,
