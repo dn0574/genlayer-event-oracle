@@ -507,3 +507,98 @@ def test_missing_lookups_are_soft(contract):
     assert contract.get_event("nope")["found"] is False
     assert contract.get_resolution(EVENT_ID, "nobody")["found"] is False
     assert contract.get_resolution(EVENT_ID, "")["found"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Steward Regression Coverage (Delimiter isolation & Truncated page guards)
+# --------------------------------------------------------------------------- #
+def test_delimiter_bearing_event_id_and_handle_rejected(contract, direct_vm, direct_alice):
+    direct_vm.sender = direct_alice
+    # Reject '|' in event_id at registration
+    with direct_vm.expect_revert("event_id cannot contain '|'"):
+        contract.register_event("ev|1", "Pipe title", "https://example.com/p", "prize")
+
+    # Reject '|' in handle_or_keyword at resolution
+    with direct_vm.expect_revert("handle_or_keyword cannot contain '|'"):
+        contract.resolve_event_winner(EVENT_ID, "user|hack")
+
+
+def test_isolated_resolution_keys_cannot_cross_overwrite(contract, direct_vm, direct_alice, direct_bob):
+    direct_vm.sender = direct_alice
+    contract.register_event("a", "Event A", "https://example.com/a", "prize A")
+    contract.register_event("a_b", "Event AB", "https://example.com/ab", "prize AB")
+
+    direct_vm.sender = direct_bob
+    # Simulate resolution for event 'a' with handle 'b_cc'
+    direct_vm.mock_web(r"https://example\.com/a", {"status": 200, "body": WINNER_PAGE})
+    direct_vm.mock_llm(PROMPT_MARKER, announce_win("b_cc"))
+    res1 = contract.resolve_event_winner("a", "b_cc")
+    assert res1["result"] == "WON"
+
+    # In naive concatenation ('a' + '|' + 'b_cc' vs 'a_b' + '|' + 'cc'),
+    # 'a:b_cc' and 'a_b:cc' would be distinct, but '1:a|b_cc' and '3:a_b|cc' are strictly isolated.
+    direct_vm.clear_mocks()
+    direct_vm.mock_web(r"https://example\.com/ab", {"status": 200, "body": PENDING_PAGE})
+    direct_vm.mock_llm(PROMPT_MARKER, still_pending())
+    res2 = contract.resolve_event_winner("a_b", "cc")
+    assert res2["result"] == "PENDING"
+
+    # Verify both resolutions coexist cleanly without collision
+    lookup1 = contract.get_resolution("a", "b_cc")
+    lookup2 = contract.get_resolution("a_b", "cc")
+    assert lookup1["found"] is True and lookup1["result"] == "WON"
+    assert lookup2["found"] is True and lookup2["result"] == "PENDING"
+
+    # Verify list_resolutions filters strictly by stored event_id, not prefix collision
+    list_a = contract.list_resolutions("a")
+    list_ab = contract.list_resolutions("a_b")
+    assert list_a["total"] == 1 and list_a["items"][0]["handle"] == "b_cc"
+    assert list_ab["total"] == 1 and list_ab["items"][0]["handle"] == "cc"
+
+
+def test_truncated_page_rejects_false_not_won(contract, direct_vm, direct_bob):
+    # Construct a huge HTML announcement page > 8000 chars where winner is after char 8000
+    prefix_noise = "<p>" + ("long announcement text line. " * 300) + "</p>"
+    huge_page = (
+        "<html><body><h1>Huge Event</h1>"
+        "<h2>Winners announced</h2>"
+        + prefix_noise +
+        "<ul><li>@dien6</li></ul></body></html>"
+    )
+    assert len(huge_page) > 8000
+
+    direct_vm.sender = direct_bob
+    # If the model does not see @dien6 because of truncation and replies NOT_WON,
+    # the contract must reject with [EXTERNAL] rather than permanently locking NOT_WON!
+    direct_vm.mock_web(r"https://example\.com/events/openbuild-week-3", {"status": 200, "body": huge_page})
+    direct_vm.mock_llm(PROMPT_MARKER, announce_not_won())
+
+    with direct_vm.expect_revert("winner list is incomplete (page text truncated"):
+        contract.resolve_event_winner(EVENT_ID, "dien6")
+
+    # Verify no corrupt state was written: resolution does not exist yet
+    check = contract.get_resolution(EVENT_ID, "dien6")
+    assert check["found"] is False
+
+
+def test_truncated_page_allows_won_if_winner_found_in_visible_portion(contract, direct_vm, direct_bob):
+    # If the winner IS in the visible portion (e.g. at the top), WON can still be accepted safely!
+    # 400 repeats (not 300) is what actually pushes the *extracted text* past
+    # MAX_PAGE_CHARS = 8000 once the tags are stripped; at 300 it stayed ~7,300.
+    prefix_noise = "<p>" + ("noise line filler text. " * 400) + "</p>"
+    huge_page_win = (
+        "<html><body><h1>Huge Event</h1>"
+        "<h2>Winners announced</h2>"
+        "<ul><li>@dien6</li></ul>"
+        + prefix_noise +
+        "</body></html>"
+    )
+    assert len(huge_page_win) > 8000
+
+    direct_vm.sender = direct_bob
+    direct_vm.mock_web(r"https://example\.com/events/openbuild-week-3", {"status": 200, "body": huge_page_win})
+    direct_vm.mock_llm(PROMPT_MARKER, announce_win("@dien6"))
+
+    res = contract.resolve_event_winner(EVENT_ID, "dien6")
+    assert res["result"] == "WON"
+    assert res["final"] is True
