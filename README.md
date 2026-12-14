@@ -2,7 +2,7 @@
 
 **이벤트 결과·당첨 오라클: 공식 발표 페이지 하나를 등록해 두면, "발표됐는가 / 이 핸들이 당첨됐는가"를 GenLayer 검증자들이 각자 페이지를 읽고 같은 답에 합의한 뒤에만 온체인에 확정하는 Intelligent Contract.**
 
-**English overview** — An organizer registers the official announcement page of a giveaway, raffle or campaign. Anyone can then ask the oracle one question: *is this event announced, and did this handle/keyword win?* The contract fetches the official page with `gl.nondet.web.get`, turns the HTML into text deterministically, and has the model answer in a fixed one-line canonical form (`ANNOUNCED|WON|@dien6`). Validators reach agreement through `gl.eq_principle.strict_eq` on that canonical line — the exact bytes, not a vibe — so the stored outcome (`ANNOUNCED`/`PENDING`, `WON`/`NOT_WON`/`PENDING`) cannot drift between validator runs. Free-text model reasoning is deliberately kept out of the consensus value; the evidence sentence on-chain is derived by the contract from the agreed decision. Pinned to the GenLayer **v0.4.0** runner (`py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0`), dry-run on Studio's GenVM, **45 tests passing** on the real GenVM in `genlayer-test` direct mode, and deployed + settled on Studio with live validator consensus. Korean guide below.
+**English overview** — An organizer registers the official announcement page of a giveaway, raffle or campaign. Anyone can then ask the oracle one question: *is this event announced, and did this handle/keyword win?* The contract fetches the official page with `gl.nondet.web.get`, turns the HTML into text deterministically, and has the model answer in a fixed one-line canonical form (`ANNOUNCED|WON|@dien6`). Validators reach agreement through `gl.eq_principle.strict_eq` on that canonical line — the exact bytes, not a vibe — so the stored outcome (`ANNOUNCED`/`PENDING`, `WON`/`NOT_WON`/`PENDING`) cannot drift between validator runs. Free-text model reasoning is deliberately kept out of the consensus value; the evidence sentence on-chain is derived by the contract from the agreed decision. Pinned to the GenLayer **v0.4.0** runner (`py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0`), dry-run on Studio's GenVM, **49 tests passing** on the real GenVM in `genlayer-test` direct mode, and deployed + settled on Studio with live validator consensus. Hardened after GenLayer Steward review: resolution slots use a length-prefixed, delimiter-safe key with `list_resolutions` filtering on the stored `event_id`, and a truncated page (8,000-char cap) can never lock in `NOT_WON`. Korean guide below.
 
 ---
 
@@ -62,12 +62,14 @@ contracts/event_outcome_oracle.py
 
 1. **결정론적 가드** (합의 비용을 쓰기 전에 실패)
    - `event_id` 형식·존재, `handle_or_keyword` 길이(2~64자)·정규화 후 비어있지 않음
+   - `event_id`/핸들에 구분자 `|` 금지(저장 키 경계를 깨뜨릴 수 있는 입력 차단)
    - 마감된 이벤트(`CLOSED`) 거부, 이미 최종 판정(`WON`/`NOT_WON`)된 슬롯 재조회 거부
    - 등록 한도(이벤트 300 / 판정 2,000) 확인
 2. **비결정 영역** — `gl.eq_principle.strict_eq(leader_fn)`
    - `gl.nondet.web.get(url)`로 공식 페이지를 읽고, 상태 코드를 4xx=`[EXTERNAL]`, 5xx=`[TRANSIENT]`로 분류
    - HTML을 결정론적으로 텍스트화(`<script>/<style>` 제거, 태그 제거, 엔티티 디코드, 공백 정리, 8,000자 상한) — 모든 검증자가 **같은 입력**을 보게 함
    - `gl.nondet.exec_prompt(..., response_format="text")`로 한 줄 정규형을 받아 검증·정규화
+   - **잘린 페이지 가드**: 텍스트가 8,000자를 넘어 잘렸는데 모델이 `NOT_WON`을 답하면 `[EXTERNAL]`로 되돌립니다. 명단 뒷부분을 못 본 상태에서 비당첨으로 **영구 확정**되는 것을 막고, 상태는 전혀 쓰지 않습니다(`WON`은 명단이 보이는 부분에 있으면 그대로 인정).
 3. **합의 결과 방어적 재검증** — 정규형을 다시 파싱해 모순·불일치가 없는지 확인
 4. **상태 커밋** — 여기까지 통과했을 때만 판정·카운터·이벤트 발표 상태 기록
 
@@ -78,13 +80,13 @@ contracts/event_outcome_oracle.py
 | `owner` | `Address` | 배포자 |
 | `events` | `TreeMap[str, Event]` | `event_id, title, official_url, expected_prize, creator, status(OPEN/CLOSED), announcement(NONE/PENDING/ANNOUNCED), resolution_count, won_count` |
 | `event_ids` | `DynArray[str]` | 등록 순서(목록 조회용) |
-| `resolutions` | `TreeMap[str, Resolution]` | 키 = `event_id` 와 정규화된 핸들의 조합. `announcement, result, evidence, attempts, resolver` |
+| `resolutions` | `TreeMap[str, Resolution]` | 키 = `str(len(event_id)) + ":" + event_id + "|" + 정규화 핸들` — 길이 접두로 이벤트 ID 경계를 고정해 서로 다른 (이벤트, 핸들) 조합이 충돌하지 않습니다. `announcement, result, evidence, attempts, resolver` |
 | `resolution_keys` | `DynArray[str]` | 판정 키 순서(이벤트별 목록 조회용, 최대 200건 스캔) |
 | `total_resolutions` / `total_wins` | `u256` | 전체 판정 수 / 전체 당첨 확정 수 |
 
 - `@Dien6`, `dien6`, `  DIEN6  `는 **같은 슬롯**입니다(정규화 키).
 - 최종 판정(`WON`/`NOT_WON`)은 재조회를 거부하고, `PENDING`만 나중에 다시 물어볼 수 있습니다. 발표가 나면 같은 슬롯이 `WON`/`NOT_WON`으로 갱신되고 `attempts`만 증가합니다.
-- 이벤트는 `resolution_count`/`won_count`로 집계되고, `list_resolutions(event_id)`로 이벤트별 판정 목록을 봅니다(최대 100건, `truncated` 플래그).
+- 이벤트는 `resolution_count`/`won_count`로 집계되고, `list_resolutions(event_id)`로 이벤트별 판정 목록을 봅니다(최대 100건, `truncated` 플래그). 목록은 키 접두 비교가 아니라 레코드에 저장된 `event_id` 필드로 걸러내므로, `a`/`a_b`처럼 한쪽이 다른 쪽의 접두인 이벤트 ID도 섞이지 않습니다.
 
 ### 메서드 요약
 
@@ -143,12 +145,12 @@ $ bash scripts/dryrun_schema.sh
 
 ```
 $ pytest tests/ -q
-.............................................                            [100%]
-45 passed in 24.31s
+.................................................                        [100%]
+49 passed in 3.39s
 ```
 
 - 실제 v0.4.0 GenVM에 컨트랙트를 올려 실행하고 **웹/LLM 호출만 모킹**했습니다. 검증 대상은 컨트랙트 로직(가드·상태 전이·합의 후 커밋·HTML 추출·정규형 파싱·오류 분류)입니다.
-- 커버리지: 등록/중복/빈 입력/URL 스킴, 등록자만 마감, `ANNOUNCED+WON`, `ANNOUNCED+NOT_WON`, `PENDING → 나중에 발표되어 WON`(attempts 2, 슬롯 1개 유지), 최종 판정 재조회 거부, 핸들 표기 통일, 한글 키워드, 키워드가 당첨 항목 안에 있는 경우, 부분 토큰 불일치 거부, 짧은/빈 핸들, 없는 이벤트, 마감된 이벤트, HTML 태그·속성 제거(모델이 원본 마크업을 못 보는지 역검증), script만 있는 페이지, 404/503 분류, 엔티티 디코드, 잘못된 모델 응답 10종, 목록/통계.
+- 커버리지: 등록/중복/빈 입력/URL 스킴, 구분자 `|` 포함 입력 거부, 길이 접두 키로 `a`/`a_b` 교차 덮어쓰기 방지(`list_resolutions` 필터 포함), 8,000자 초과 페이지에서 `NOT_WON` 거부·`WON` 허용, 등록자만 마감, `ANNOUNCED+WON`, `ANNOUNCED+NOT_WON`, `PENDING → 나중에 발표되어 WON`(attempts 2, 슬롯 1개 유지), 최종 판정 재조회 거부, 핸들 표기 통일, 한글 키워드, 키워드가 당첨 항목 안에 있는 경우, 부분 토큰 불일치 거부, 짧은/빈 핸들, 없는 이벤트, 마감된 이벤트, HTML 태그·속성 제거(모델이 원본 마크업을 못 보는지 역검증), script만 있는 페이지, 404/503 분류, 엔티티 디코드, 잘못된 모델 응답 10종, 목록/통계.
 - **합의(다중 검증자) 자체는 direct 모드에서 재현할 수 없습니다.** `strict_eq`의 검증자는 검증자마다 샌드박스 VM을 spawn하는데 direct 모드는 이 spawn을 에뮬레이트하지 않습니다(`direct_vm.run_validator()` 재생 불가). 그래서 다중 검증자 합의는 아래 6-4의 Studio 실배포로 확인했습니다.
 
 ### 6-4. Studio 실배포 + 실합의 (studionet, Normal Full Consensus)
@@ -192,6 +194,42 @@ $ pytest tests/ -q
 ```
 
 같은 페이지·같은 이벤트에서 **당첨자와 비당첨자를 실제로 구분**했고(`WON` 1 / `NOT_WON` 1), 발표 전 페이지는 `PENDING`으로 남겨 재조회 가능 상태로 두었습니다. 테스트에 쓴 "공식 발표 페이지"는 이 저장소의 [`examples/`](examples/)에 공개된 공지 형식 문서입니다(raw.githubusercontent.com에서 HTTP 200 `text/plain`으로 제공).
+
+### 6-4b. Steward 반영본 재배포 (2026-12-14, studionet)
+
+Steward 리뷰 반영 후의 수정본을 같은 Studio 계정으로 다시 배포했습니다.
+
+| 항목 | 값 |
+|---|---|
+| 컨트랙트 주소 | `0xf01b7a4605e5A1C4dF3049579F55146127F8A650` |
+| Deploy tx | `0x5a427d6ccc6f2ffc8e17193f7ce327eaac3531f788f4acda1e0d290a4a1ac10a` |
+| 실행 환경 | Studio v0.123.9 / studionet / **Normal (Full Consensus)** / 내장 계정 `0x13d32a24df7c4c852bfa30afb1117ff03b011fd4` |
+| 결과 | **FINALIZED · GenVM SUCCESS · Consensus Accepted** (검증자 5, 회전 0, 2026-12-14 09:26:38) |
+| Explorer | <https://explorer-studio.genlayer.com/address/0xf01b7a4605e5A1C4dF3049579F55146127F8A650> |
+
+배포 후 온체인 호출 확인(Studio RPC `gen_call`, 읽기):
+
+```json
+// get_stats()
+{"owner": "0x13d32a24df7c4c852bfa30afb1117ff03b011fd4", "total_events": 0,
+ "announced_events": 0, "total_resolutions": 0, "total_wins": 0}
+
+// list_events()
+{"total": 0, "returned": 0, "truncated": false, "items": []}
+```
+
+쓰기 경로(`register_event`)는 Studio `sim_call` 시뮬레이션으로 실행해 `execution_result: SUCCESS`와 저장소 변경 14개 슬롯을 확인했습니다. 외부 SDK 클라이언트에서의 실 트랜잭션 전송은 Studio의 수수료 봉투 요구(`FeesDistributionMissing`)로 네트워크 단계에서 거부되어, 실 쓰기·합의는 Studio UI 세션에서 확인하는 경로로 남깁니다(직전 배포 `0xb6F5…4b76`에서 6건 FINALIZED로 확인한 경로와 동일).
+
+### 6-5. Steward 리뷰 반영 (수정본)
+
+GenLayer Steward 리뷰에서 지적된 두 가지를 계약과 테스트에 반영했습니다.
+
+| 지적 | 반영 | 회귀 테스트 |
+|---|---|---|
+| 판정 저장 키가 `event_id + "|" + handle` 이라 구분자·접두 충돌에 취약하고, `list_resolutions`도 키 접두로 걸렀음 | 키를 `str(len(event_id)) + ":" + event_id + "|" + handle` 로 바꿔 이벤트 ID 경계를 길이로 고정하고, 등록·조회 입력에서 `|` 를 거부. `list_resolutions` 는 레코드의 `event_id` 필드로 필터 | `test_delimiter_bearing_event_id_and_handle_rejected`, `test_isolated_resolution_keys_cannot_cross_overwrite` |
+| 8,000자에서 페이지가 잘리면 명단 뒷부분의 당첨자를 못 보고 `NOT_WON` 으로 영구 확정될 수 있음 | 잘림 여부를 `_extract_page_content` 가 함께 반환하고, 잘린 페이지에서 `NOT_WON` 이면 `[EXTERNAL]` 로 되돌려 상태를 쓰지 않음. `WON` 과 `PENDING` 은 종전대로 | `test_truncated_page_rejects_false_not_won`, `test_truncated_page_allows_won_if_winner_found_in_visible_portion` |
+
+검증: `genvm-lint`(E014 오탐 2건 외 통과·SDK 검증 메서드 8개) / `pytest` **49 passed**.
 
 ## 7. Studio에서 5분 만에 테스트하기
 
@@ -237,8 +275,8 @@ pytest tests/ -q
 ## 9. 파일 구조
 
 ```
-contracts/event_outcome_oracle.py     # Intelligent Contract (v0.4.0 핀, 648줄)
-tests/test_event_outcome_oracle.py    # 45개 pytest (genlayer-test direct 모드)
+contracts/event_outcome_oracle.py     # Intelligent Contract (v0.4.0 핀, 669줄)
+tests/test_event_outcome_oracle.py    # 49개 pytest (genlayer-test direct 모드)
 examples/openbuild-week-3-winners.txt # 실배포 테스트에 쓴 공지 예시(발표 완료)
 examples/openbuild-week-4-pending.txt # 실배포 테스트에 쓴 공지 예시(발표 전)
 conftest.py                           # GENVM_VERSION 고정
@@ -255,7 +293,7 @@ requirements-dev.txt
 - **당첨자 명단에 핸들이 정확히 적혀 있어야** `WON`이 됩니다. 닉네임이 다르게 적혔거나(예: 이름만 기재) 이미지로만 올라간 명단은 판정할 수 없습니다.
 - **로그인·페이월·봇 차단 페이지는 취약합니다.** 4xx는 `[EXTERNAL]` 오류로 되돌아가고 판정이 만들어지지 않습니다(텍스트만으로 추정하지 않음).
 - **한 이벤트·한 핸들당 최종 판정 1개**입니다. 발표 후 명단이 정정되어도 이미 확정된 `WON`/`NOT_WON`은 다시 물을 수 없습니다(설계상 확정성 우선). 정정이 필요하면 새 이벤트 ID로 등록하는 방식입니다.
-- **페이지 텍스트 상한 8,000자**입니다. 명단이 아주 긴 페이지는 뒷부분 당첨자가 잘릴 수 있습니다.
+- **페이지 텍스트 상한 8,000자**입니다. 명단이 아주 긴 페이지는 뒷부분 당첨자가 잘릴 수 있어, 잘린 페이지에서 `NOT_WON`이 나오면 확정하지 않고 `[EXTERNAL]` 오류로 되돌립니다(잘못된 비당첨 확정 방지). 그 경우 판정은 남지 않으므로 더 짧은 공지 페이지로 다시 물어야 합니다.
 - **이미지·PDF 명단 미지원**, 텍스트/HTML만 다룹니다.
 - **프롬프트 인젝션은 완화이지 차단이 아닙니다.** 페이지 안의 지시문을 무시하라고 프롬프트에 명시하고, 토큰 단위 일치·모순 검사·검증자 재평가로 막지만 100%를 주장하지 않습니다.
 - **러너 핀은 네트워크별입니다.** 이 컨트랙트는 Studio(studionet)·Testnet Bradbury Phase 3용 v0.4.0 핀입니다. 다른 네트워크에 올릴 때는 그 네트워크의 러너로 드라이런을 다시 확인해야 합니다.
